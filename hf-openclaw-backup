@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+# hf-openclaw-backup — Backup and restore OpenClaw agent workspaces to HF Buckets
+#
+# Usage:
+#   hf openclaw-backup init [--bucket NAME]     Create a private bucket for your workspace
+#   hf openclaw-backup push [--delete]           Sync workspace → bucket
+#   hf openclaw-backup pull [--delete]           Sync bucket → workspace
+#   hf openclaw-backup status                    Show bucket info and diff
+#   hf openclaw-backup config                    Show current configuration
+#
+# The workspace path and bucket name are auto-detected or can be overridden
+# with OPENCLAW_WORKSPACE and OPENCLAW_BUCKET environment variables.
+
+set -euo pipefail
+
+# --- Configuration ---
+
+WORKSPACE="${OPENCLAW_WORKSPACE:-${HOME}/.openclaw/workspace}"
+CONFIG_FILE="${HOME}/.openclaw/backup.conf"
+
+# Default excludes — sensitive files that shouldn't be backed up
+DEFAULT_EXCLUDES=(
+  ".env"
+  ".env.*"
+  "*.secret"
+  "*.key"
+  "*.pem"
+  ".git/"
+  "node_modules/"
+  "__pycache__/"
+  ".DS_Store"
+)
+
+# --- Helpers ---
+
+info()  { echo "🔧 $*"; }
+error() { echo "❌ $*" >&2; exit 1; }
+warn()  { echo "⚠️  $*" >&2; }
+
+load_config() {
+  if [[ -f "$CONFIG_FILE" ]]; then
+    # shellcheck source=/dev/null
+    source "$CONFIG_FILE"
+  fi
+  BUCKET="${OPENCLAW_BUCKET:-${BACKUP_BUCKET:-}}"
+}
+
+save_config() {
+  mkdir -p "$(dirname "$CONFIG_FILE")"
+  cat > "$CONFIG_FILE" <<EOF
+# OpenClaw Backup Configuration
+# Created by hf-openclaw-backup
+BACKUP_BUCKET="${BUCKET}"
+BACKUP_WORKSPACE="${WORKSPACE}"
+EOF
+  info "Config saved to ${CONFIG_FILE}"
+}
+
+require_bucket() {
+  if [[ -z "${BUCKET:-}" ]]; then
+    error "No bucket configured. Run 'hf openclaw-backup init' first."
+  fi
+}
+
+require_workspace() {
+  if [[ ! -d "$WORKSPACE" ]]; then
+    error "Workspace not found at ${WORKSPACE}. Is OpenClaw installed?"
+  fi
+}
+
+build_exclude_args() {
+  local args=()
+  for pattern in "${DEFAULT_EXCLUDES[@]}"; do
+    args+=(--exclude "$pattern")
+  done
+  # Also read .backupignore if it exists
+  if [[ -f "${WORKSPACE}/.backupignore" ]]; then
+    args+=(--filter-from "${WORKSPACE}/.backupignore")
+  fi
+  echo "${args[@]}"
+}
+
+get_username() {
+  hf auth whoami 2>/dev/null | head -1 || error "Not logged in. Run 'hf auth login' first."
+}
+
+# --- Commands ---
+
+cmd_init() {
+  local bucket_name=""
+  local username
+
+  # Parse args
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --bucket) bucket_name="$2"; shift 2 ;;
+      -h|--help) cmd_help; exit 0 ;;
+      *) error "Unknown option: $1" ;;
+    esac
+  done
+
+  username="$(get_username)"
+
+  if [[ -z "$bucket_name" ]]; then
+    bucket_name="${username}/openclaw-workspace"
+  fi
+
+  # Check if bucket already exists
+  if hf buckets info "$bucket_name" &>/dev/null; then
+    info "Bucket ${bucket_name} already exists."
+  else
+    info "Creating private bucket: ${bucket_name}"
+    hf buckets create "${bucket_name##*/}" --private \
+      ${bucket_name%%/*} 2>/dev/null || \
+    hf buckets create "${bucket_name}" --private 2>/dev/null || \
+    error "Failed to create bucket. Check your permissions."
+    info "Bucket created: ${bucket_name}"
+  fi
+
+  BUCKET="$bucket_name"
+  save_config
+
+  echo ""
+  info "Ready! Your workspace will sync to: hf://buckets/${BUCKET}"
+  echo ""
+  echo "  Push:   hf openclaw-backup push"
+  echo "  Pull:   hf openclaw-backup pull"
+  echo "  Status: hf openclaw-backup status"
+}
+
+cmd_push() {
+  load_config
+  require_bucket
+  require_workspace
+
+  local delete_flag=""
+  local dry_run=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --delete)  delete_flag="--delete"; shift ;;
+      --dry-run) dry_run="--dry-run"; shift ;;
+      -h|--help) echo "Usage: hf openclaw-backup push [--delete] [--dry-run]"; exit 0 ;;
+      *) error "Unknown option: $1" ;;
+    esac
+  done
+
+  local exclude_args
+  exclude_args="$(build_exclude_args)"
+
+  info "Syncing workspace → hf://buckets/${BUCKET}"
+
+  # shellcheck disable=SC2086
+  hf sync "${WORKSPACE}" "hf://buckets/${BUCKET}" \
+    ${delete_flag} \
+    ${dry_run} \
+    ${exclude_args}
+
+  if [[ -z "$dry_run" ]]; then
+    info "Push complete ✅"
+  fi
+}
+
+cmd_pull() {
+  load_config
+  require_bucket
+  require_workspace
+
+  local delete_flag=""
+  local dry_run=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --delete)  delete_flag="--delete"; shift ;;
+      --dry-run) dry_run="--dry-run"; shift ;;
+      -h|--help) echo "Usage: hf openclaw-backup pull [--delete] [--dry-run]"; exit 0 ;;
+      *) error "Unknown option: $1" ;;
+    esac
+  done
+
+  info "Syncing hf://buckets/${BUCKET} → workspace"
+
+  # shellcheck disable=SC2086
+  hf sync "hf://buckets/${BUCKET}" "${WORKSPACE}" \
+    ${delete_flag} \
+    ${dry_run}
+
+  if [[ -z "$dry_run" ]]; then
+    info "Pull complete ✅"
+  fi
+}
+
+cmd_status() {
+  load_config
+  require_bucket
+
+  echo "📦 Bucket: hf://buckets/${BUCKET}"
+  echo "📁 Workspace: ${WORKSPACE}"
+  echo ""
+
+  # Show bucket info
+  hf buckets info "$BUCKET" 2>/dev/null || warn "Could not fetch bucket info."
+  echo ""
+
+  # Show what would change
+  info "Checking for changes (dry run)..."
+  local exclude_args
+  exclude_args="$(build_exclude_args)"
+
+  # shellcheck disable=SC2086
+  hf sync "${WORKSPACE}" "hf://buckets/${BUCKET}" \
+    --dry-run \
+    ${exclude_args} 2>&1 | head -50
+
+  echo ""
+  info "Run 'hf openclaw-backup push' to sync changes."
+}
+
+cmd_config() {
+  load_config
+  echo "📦 Bucket:    ${BUCKET:-<not set>}"
+  echo "📁 Workspace: ${WORKSPACE}"
+  echo "📄 Config:    ${CONFIG_FILE}"
+  if [[ -f "$CONFIG_FILE" ]]; then
+    echo ""
+    cat "$CONFIG_FILE"
+  fi
+}
+
+cmd_help() {
+  cat <<'EOF'
+hf-openclaw-backup — Backup and restore OpenClaw agent workspaces to HF Buckets
+
+Commands:
+  init [--bucket NAME]   Create a private bucket and configure backup
+  push [--delete]        Sync local workspace → bucket (upload changes)
+  pull [--delete]        Sync bucket → local workspace (download changes)
+  status                 Show bucket info and pending changes
+  config                 Show current configuration
+
+Options:
+  --delete               Remove files in destination not present in source
+  --dry-run              Preview changes without applying them
+
+Environment:
+  OPENCLAW_WORKSPACE     Override workspace path (default: ~/.openclaw/workspace)
+  OPENCLAW_BUCKET        Override bucket name (default: from config)
+  HF_TOKEN               Hugging Face token for authentication
+
+Files:
+  ~/.openclaw/backup.conf           Backup configuration
+  ~/.openclaw/workspace/.backupignore   Additional exclude patterns (gitignore format)
+
+Examples:
+  hf openclaw-backup init                        # First-time setup
+  hf openclaw-backup push                        # Backup workspace
+  hf openclaw-backup pull                        # Restore on a new machine
+  hf openclaw-backup push --delete               # Full mirror (removes deleted files)
+  hf openclaw-backup status                      # Check what would change
+  hf openclaw-backup init --bucket myorg/dave    # Custom bucket name
+EOF
+}
+
+# --- Main ---
+
+load_config
+
+case "${1:-help}" in
+  init)   shift; cmd_init "$@" ;;
+  push)   shift; cmd_push "$@" ;;
+  pull)   shift; cmd_pull "$@" ;;
+  status) shift; cmd_status "$@" ;;
+  config) shift; cmd_config "$@" ;;
+  -h|--help|help) cmd_help ;;
+  *) error "Unknown command: $1. Run 'hf openclaw-backup help' for usage." ;;
+esac

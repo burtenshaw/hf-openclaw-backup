@@ -1,0 +1,14 @@
+{
+  "name": "hf-openclaw-backup",
+  "description": "Backup and restore OpenClaw agent workspaces to HF Buckets",
+  "entrypoint": "hf-openclaw-backup",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "requires": [
+    "bash",
+    "hf"
+  ],
+  "env": {
+    "HF_TOKEN": "Hugging Face user token with write access"
+  }
+}
