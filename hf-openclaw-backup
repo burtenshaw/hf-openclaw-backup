@@ -25,10 +25,14 @@ DEFAULT_EXCLUDES=(
   "*.secret"
   "*.key"
   "*.pem"
-  ".git/"
-  "node_modules/"
-  "__pycache__/"
+  ".git/**"
+  "*/.git/**"
+  "node_modules/**"
+  "*/node_modules/**"
+  "__pycache__/**"
+  "*/__pycache__/**"
   ".DS_Store"
+  "*/.DS_Store"
 )
 
 # --- Helpers ---
@@ -69,19 +73,21 @@ require_workspace() {
 }
 
 build_exclude_args() {
-  local args=()
+  EXCLUDE_ARGS=()
   for pattern in "${DEFAULT_EXCLUDES[@]}"; do
-    args+=(--exclude "$pattern")
+    EXCLUDE_ARGS+=(--exclude "$pattern")
   done
   # Also read .backupignore if it exists
   if [[ -f "${WORKSPACE}/.backupignore" ]]; then
-    args+=(--filter-from "${WORKSPACE}/.backupignore")
+    EXCLUDE_ARGS+=(--filter-from "${WORKSPACE}/.backupignore")
   fi
-  echo "${args[@]}"
 }
 
 get_username() {
-  hf auth whoami 2>/dev/null | head -1 || error "Not logged in. Run 'hf auth login' first."
+  local raw
+  raw="$(hf auth whoami 2>/dev/null | head -1)" || error "Not logged in. Run 'hf auth login' first."
+  # Strip ANSI escape codes and extract username
+  echo "$raw" | sed 's/\x1b\[[0-9;]*m//g' | awk '{print $NF}' | tr -d '[:space:]'
 }
 
 # --- Commands ---
@@ -110,10 +116,8 @@ cmd_init() {
     info "Bucket ${bucket_name} already exists."
   else
     info "Creating private bucket: ${bucket_name}"
-    hf buckets create "${bucket_name##*/}" --private \
-      ${bucket_name%%/*} 2>/dev/null || \
-    hf buckets create "${bucket_name}" --private 2>/dev/null || \
-    error "Failed to create bucket. Check your permissions."
+    hf buckets create "${bucket_name}" --private --exist-ok || \
+      error "Failed to create bucket. Check your permissions."
     info "Bucket created: ${bucket_name}"
   fi
 
@@ -145,16 +149,14 @@ cmd_push() {
     esac
   done
 
-  local exclude_args
-  exclude_args="$(build_exclude_args)"
+  build_exclude_args
 
   info "Syncing workspace → hf://buckets/${BUCKET}"
 
-  # shellcheck disable=SC2086
   hf sync "${WORKSPACE}" "hf://buckets/${BUCKET}" \
     ${delete_flag} \
     ${dry_run} \
-    ${exclude_args}
+    "${EXCLUDE_ARGS[@]}"
 
   if [[ -z "$dry_run" ]]; then
     info "Push complete ✅"
@@ -180,7 +182,6 @@ cmd_pull() {
 
   info "Syncing hf://buckets/${BUCKET} → workspace"
 
-  # shellcheck disable=SC2086
   hf sync "hf://buckets/${BUCKET}" "${WORKSPACE}" \
     ${delete_flag} \
     ${dry_run}
@@ -204,13 +205,11 @@ cmd_status() {
 
   # Show what would change
   info "Checking for changes (dry run)..."
-  local exclude_args
-  exclude_args="$(build_exclude_args)"
+  build_exclude_args
 
-  # shellcheck disable=SC2086
   hf sync "${WORKSPACE}" "hf://buckets/${BUCKET}" \
     --dry-run \
-    ${exclude_args} 2>&1 | head -50
+    "${EXCLUDE_ARGS[@]}" 2>&1 | head -50
 
   echo ""
   info "Run 'hf openclaw-backup push' to sync changes."
